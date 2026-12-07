@@ -1,0 +1,60 @@
+name: Publish Helm Charts
+description: Publish packaged Helm charts to a static Helm repository in an S3-compatible bucket, merging them into its existing index.yaml.
+
+inputs:
+  charts_dir:
+    description: Directory to search, recursively, for packaged charts (*.tgz).
+    required: true
+  bucket:
+    description: Bucket that hosts the Helm repository.
+    required: true
+  prefix:
+    description: Key prefix of the repository inside the bucket, without slashes.
+    required: false
+    default: helm
+  endpoint_url:
+    description: S3 endpoint URL for non-AWS storage such as Cloudflare R2. Leave empty for AWS S3.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Publish Helm charts
+      shell: bash
+      env:
+        CHARTS_DIR: ${{ inputs.charts_dir }}
+        BUCKET: ${{ inputs.bucket }}
+        PREFIX: ${{ inputs.prefix }}
+        ENDPOINT_URL: ${{ inputs.endpoint_url }}
+      run: |
+        set -euo pipefail
+
+        s3api() {
+          aws s3api "$@" --bucket "$BUCKET" ${ENDPOINT_URL:+--endpoint-url "$ENDPOINT_URL"}
+        }
+
+        stage="$(mktemp -d)"
+        # Batched with + so a failed cp fails find, and with it the step.
+        find "$CHARTS_DIR" -name '*.tgz' -exec cp -t "$stage/" {} +
+        if ! compgen -G "$stage/*.tgz" >/dev/null; then
+          echo "ERROR: no packaged charts (*.tgz) found under $CHARTS_DIR" >&2
+          exit 1
+        fi
+        ls -la "$stage"
+
+        # Merge into the existing index and never fall back to a fresh one: other
+        # repositories may publish to the same index, and a fresh index would drop
+        # their charts.
+        s3api get-object --key "$PREFIX/index.yaml" "$stage/previous-index.yaml" >/dev/null
+        helm repo index --merge "$stage/previous-index.yaml" "$stage"
+        rm -f "$stage/previous-index.yaml"
+
+        for tgz in "$stage"/*.tgz; do
+          s3api put-object --key "$PREFIX/$(basename "$tgz")" --body "$tgz" --content-type application/gzip >/dev/null
+        done
+
+        # Upload the index last so consumers see a consistent state.
+        s3api put-object --key "$PREFIX/index.yaml" --body "$stage/index.yaml" >/dev/null
+
+        echo "Published $(find "$stage" -name '*.tgz' | wc -l | tr -d ' ') chart(s) to $BUCKET/$PREFIX"
