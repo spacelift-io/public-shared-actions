@@ -1,0 +1,257 @@
+name: Setup Go with cache control
+description: The official setup-go lacks sufficient control over cache, so we wrap it
+
+inputs:
+  cache-prefix:
+    description: 'Prefix for the cache key'
+    required: true
+  valid-cache-prefixes:
+    description: |
+      Space-separated list of allowed cache-prefix values. A typo in cache-prefix silently causes
+      cache misses, so callers can list their prefixes here. Empty skips the check.
+    required: false
+    default: ''
+  cache-restore:
+    description: 'Whether to restore the cache at the start of the job'
+    required: false
+    default: 'true'
+  cache-save:
+    description: 'Whether to save the cache after the job completes'
+    required: false
+    default: 'false'
+  cache-per-commit:
+    description: |
+      Whether to key the cache by commit instead of by date, so every merge to main saves its own cache
+      and each branch restores the one from the main commit it started from.
+      It takes more storage, so use it where an outdated cache makes the job much slower. See README.md.
+    required: false
+    default: 'false'
+  go-version:
+    description: 'The Go version to install'
+    required: false
+    default: '1.27'
+  with-race:
+    description: |
+      Whether this cache is for builds with the -race flag.
+      IMPORTANT: Mixing race and non-race builds causes 100% cache misses.
+    required: true
+  private-modules-app-id:
+    description: 'App ID or client ID of the GitHub App that can read private-modules-repos'
+    required: false
+    default: ''
+  private-modules-app-key:
+    description: 'Private key of that GitHub App'
+    required: false
+    default: ''
+  private-modules-repos:
+    description: |
+      Non-public repos of the same owner with Go modules, one per line. Each one goes to GOPRIVATE and
+      to the token, and the GitHub App must be installed on it. Empty skips the private module download.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Validate cache-prefix
+      if: inputs.valid-cache-prefixes != ''
+      shell: bash
+      env:
+        VALID_PREFIXES: ${{ inputs.valid-cache-prefixes }}
+        CACHE_PREFIX: ${{ inputs.cache-prefix }}
+      run: |
+        for valid in $VALID_PREFIXES; do
+          if [[ "$CACHE_PREFIX" == "$valid" ]]; then
+            exit 0
+          fi
+        done
+        formatted_valid_prefixes=$(echo "$VALID_PREFIXES" | sed 's/ /, /g')
+        echo "::error::cache-prefix must be one of: [$formatted_valid_prefixes] (got '$CACHE_PREFIX')"
+        exit 1
+
+    - name: Set up Go
+      id: setup-go
+      uses: actions/setup-go@v6
+      with:
+        go-version: ${{ inputs.go-version }}
+        # Resolve to the latest patch version before checking the executor's cache.
+        # This ensures we get security patches even if the runner's cached version
+        # is outdated. May be slower if cache misses; no effect if already current.
+        check-latest: true
+        cache: false
+
+    - name: Calculate cache key
+      id: cache-key
+      shell: bash
+      env:
+        CACHE_PER_COMMIT: ${{ inputs.cache-per-commit }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        go_version="${{ steps.setup-go.outputs.go-version }}"
+        date=$(date -u '+%Y-%m-%d')
+        race_suffix=$([ "${{ inputs.with-race }}" = "true" ] && echo "race" || echo "without-race")
+        
+        # This will allow us to get the most recent cache:
+        key_restore_prefix="${{ inputs.cache-prefix }}-go-${go_version}-${{ runner.os }}-${{ runner.arch }}-${race_suffix}"
+        echo "key-restore-prefix=${key_restore_prefix}" >> $GITHUB_OUTPUT
+        
+        # However, we prefer to get the most recent one for the same dependencies, e.g., for older PRs:
+        key_restore_prefix_with_hash="${key_restore_prefix}-${{ hashFiles('**/go.sum') }}"
+        echo "key-restore-prefix-with-hash=${key_restore_prefix_with_hash}" >> $GITHUB_OUTPUT
+
+        # At least every day we want to generate a new cache entry to keep the cache warm:
+        key="${key_restore_prefix_with_hash}-${date}"
+
+        # Or one per commit, trying first the main commit the branch started from (from the API: the checkout is shallow):
+        if [ "$CACHE_PER_COMMIT" = "true" ]; then
+          key="${key_restore_prefix_with_hash}-${GITHUB_SHA}"
+          if merge_base=$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}?per_page=1" --jq '.merge_base_commit.sha'); then
+            echo "Merge base with main: ${merge_base}"
+            echo "key-merge-base=${key_restore_prefix_with_hash}-${merge_base}" >> $GITHUB_OUTPUT
+          else
+            echo "::warning::Could not find the merge base of ${GITHUB_SHA} with main, using the newest cache instead"
+          fi
+        fi
+        echo "key=${key}" >> $GITHUB_OUTPUT
+
+    # We conditionally use actions/cache vs actions/cache/restore to control save behavior.
+    # See README.md for details on the post-hook mechanism.
+
+    - name: Restore Go cache (no post-hook save)
+      if: inputs.cache-restore == 'true' && inputs.cache-save == 'false'
+      uses: actions/cache/restore@v5
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: ${{ steps.cache-key.outputs.key }}
+        restore-keys: |
+          ${{ steps.cache-key.outputs.key-merge-base }}
+          ${{ steps.cache-key.outputs.key-restore-prefix-with-hash }}-
+          ${{ steps.cache-key.outputs.key-restore-prefix }}-
+
+    - name: Restore Go cache (with post-hook save)
+      if: inputs.cache-save == 'true'
+      uses: actions/cache@v5
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: ${{ steps.cache-key.outputs.key }}
+        restore-keys: |
+          ${{ steps.cache-key.outputs.key-merge-base }}
+          ${{ steps.cache-key.outputs.key-restore-prefix-with-hash }}-
+          ${{ steps.cache-key.outputs.key-restore-prefix }}-
+        lookup-only: ${{ inputs.cache-restore == 'false' }}
+
+    - name: Print cache sizes (restored)
+      shell: bash
+      run: |
+        echo "GOMODCACHE: $(du -sh ~/go/pkg/mod 2>/dev/null | cut -f1 || echo 'N/A')"
+        echo "GOCACHE:    $(du -sh ~/.cache/go-build 2>/dev/null | cut -f1 || echo 'N/A')"
+
+    - name: Mark private Go modules
+      if: inputs.private-modules-repos != ''
+      shell: bash
+      env:
+        REPOS: ${{ inputs.private-modules-repos }}
+      run: |
+        goprivate=""
+        for repo in $REPOS; do
+          goprivate+="${goprivate:+,}github.com/${GITHUB_REPOSITORY_OWNER}/${repo}"
+        done
+        echo "GOPRIVATE=${goprivate}" | tee -a "$GITHUB_ENV"
+
+    - name: Generate token for private Go modules
+      if: inputs.private-modules-repos != ''
+      id: private-modules-token
+      uses: actions/create-github-app-token@v3
+      with:
+        client-id: ${{ inputs.private-modules-app-id }}
+        private-key: ${{ inputs.private-modules-app-key }}
+        owner: ${{ github.repository_owner }}
+        repositories: ${{ inputs.private-modules-repos }}
+        permission-contents: read
+
+    # Only this step gets the token. Later steps, including third-party actions, read the
+    # private modules from the module cache this step fills.
+    - name: Download Go modules
+      if: inputs.private-modules-repos != ''
+      shell: bash
+      env:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: url.https://x-access-token:${{ steps.private-modules-token.outputs.token }}@github.com/spacelift-io/.insteadOf
+        GIT_CONFIG_VALUE_0: https://github.com/spacelift-io/
+      run: go mod download
+
+    # Normalize file modification times to improve Go test cache hit rate.
+    # Go's test cache includes file modification times in its cache key calculation
+    # but git doesn't preserve mtimes - each checkout creates files with current timestamps.
+    # This causes cache misses even when file content is identical.
+    # See https://github.com/golang/go/issues/58571 for details.
+    # As this is a local action, the source code must have been checked out,
+    # so we can fix the timestamps of the code.
+    # The mtimehash utility - written for this - sets mtimes based on content hash.
+
+    - name: Install mtimehash
+      shell: bash
+      run: time go install github.com/slsyy/mtimehash/cmd/mtimehash@a6b5da4ed2c4a40e7b805534b004e9fde7b53ce0 # v1.0.0
+
+    - name: Normalize file timestamps for test cache
+      shell: bash
+      run: set -o pipefail && find . -type f ! -path ./.git/\*\* | time mtimehash
+
+    # Safety mechanism: When with-race is true, automatically set GOFLAGS="-race"
+    # for all subsequent steps. This prevents accidentally mixing race and non-race caches
+    # by ensuring the -race flag is always present, either by the user setting `-race` or from GOFLAGS.
+    - name: Set GOFLAGS for race builds
+      if: inputs.with-race == 'true'
+      shell: bash
+      run: echo "GOFLAGS=-race" >> $GITHUB_ENV
+
+    # Aggressive build cache pruning to reduce cache size.
+    #
+    # Go's built-in cache garbage collector is too lenient for CI:
+    # - Keeps entries for 5 days (trimLimit) before deletion
+    # - Only runs GC once per 24 hours (trimInterval)
+    # - Result: the cache keeps growing and gets slow to restore
+    #
+    # How Go marks cache entries as "in use":
+    # - When Go reads a cache entry, it calls markUsed() which updates the file's mtime
+    # - To reduce I/O, mtime is only updated if the current mtime is >1 hour old (mtimeInterval)
+    # - Go's GC deletes files with mtime older than 5 days + 1 hour
+    #
+    # Why this aggressive pruning is safe in our workflow:
+    # 1. Restore cache → files have old mtimes from when cache was saved (hours/days ago)
+    # 2. Run tests → Go's markUsed() updates mtime to "now" for all accessed entries
+    #    (restored mtimes are >1 hour old, so all get touched; see below for cache-per-commit)
+    # 3. Prune files >90 min old → only removes entries NOT used in this run
+    # 4. Save cache → lean cache with only what was actually needed
+    #
+    # With cache-per-commit, restored files can be only minutes old. The ones this run doesn't use then stay
+    # until they're over 90 minutes old, so the cache can grow while merges are close together.
+    #
+    # The 90-minute threshold provides a 30-minute buffer over Go's 1-hour mtime window,
+    # ensuring entries accessed during the build aren't accidentally deleted.
+    #
+    # This does NOT interfere with mtimehash (source code mtime normalization) because:
+    # - mtimehash runs on source files in the checkout directory (find . -type f)
+    # - This pruning runs on the build cache (~/.cache/go-build)
+    # - They operate on completely separate file trees
+    #
+    # Result: the saved cache holds only what the run used, so it stays small and quick to restore.
+
+    # Post hooks run in reverse order, so this runs after trimming.
+    - name: Print cache sizes (trimmed, post-hook)
+      if: inputs.cache-save == 'true'
+      uses: $/actions/setup-go/post-action-hook
+      with:
+        after: |
+          echo "GOMODCACHE: $(du -sh ~/go/pkg/mod 2>/dev/null | cut -f1 || echo 'N/A')"
+          echo "GOCACHE:    $(du -sh ~/.cache/go-build 2>/dev/null | cut -f1 || echo 'N/A')"
+
+    - name: Trim Go build cache (post-hook, runs first)
+      if: inputs.cache-save == 'true'
+      uses: $/actions/setup-go/post-action-hook
+      with:
+        after: find ~/.cache/go-build -type f -mmin +90 -delete
