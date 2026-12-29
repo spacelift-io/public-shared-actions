@@ -1,0 +1,12 @@
+name: Post Action Hook
+description: Workaround for composite actions which do not support post hooks
+
+inputs:
+  after:
+    description: Script to execute in the post hook
+    required: true
+
+runs:
+  using: node24
+  main: main.js
+  post: post.js
