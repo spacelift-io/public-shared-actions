@@ -27,9 +27,13 @@ inputs:
     required: false
     default: 'false'
   go-version:
-    description: 'The Go version to install'
+    description: 'The Go version to install. Ignored when go-version-file is set.'
     required: false
     default: '1.27'
+  go-version-file:
+    description: 'Path to a file with the Go version to install, e.g., go.mod. Empty uses go-version.'
+    required: false
+    default: ''
   with-race:
     description: |
       Whether this cache is for builds with the -race flag.
@@ -49,6 +53,11 @@ inputs:
       to the token, and the GitHub App must be installed on it. Empty skips the private module download.
     required: false
     default: ''
+
+outputs:
+  go-version:
+    description: 'The installed Go version, e.g., 1.27.5'
+    value: ${{ steps.setup-go.outputs.go-version }}
 
 runs:
   using: composite
@@ -73,7 +82,9 @@ runs:
       id: setup-go
       uses: actions/setup-go@v6
       with:
-        go-version: ${{ inputs.go-version }}
+        # actions/setup-go ignores the file when it gets both, and go-version always has a default here.
+        go-version: ${{ inputs.go-version-file == '' && inputs.go-version || '' }}
+        go-version-file: ${{ inputs.go-version-file }}
         # Resolve to the latest patch version before checking the executor's cache.
         # This ensures we get security patches even if the runner's cached version
         # is outdated. May be slower if cache misses; no effect if already current.
