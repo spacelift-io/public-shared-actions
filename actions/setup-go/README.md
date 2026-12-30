@@ -10,6 +10,27 @@ The official `actions/setup-go` lacks sufficient control over caching behavior. 
 2. The cache either matches or misses with no fallback lookup (e.g., a go.mod change results in a full cache miss)
 3. Cannot use a cache without saving—if there's a cache miss, it always saves
 
+## Go version
+
+By default the action installs the latest patch release of the version in `go-version`. To use the version from `go.mod`
+instead, set `go-version-file: go.mod`. `go-version` is then ignored.
+
+The `go-version` output has the exact version that was installed, e.g., `1.27.5`. Use it in the keys of your own caches:
+
+```yaml
+- id: setup-go
+  uses: spacelift-io/public-shared-actions/actions/setup-go@<sha>
+  with:
+    cache-prefix: build
+    with-race: false
+    go-version-file: go.mod
+
+- uses: actions/cache@<sha>
+  with:
+    path: bin
+    key: tools-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('tools.mk') }}
+```
+
 ## Private Go modules
 
 `GITHUB_TOKEN` can only read the calling repo, so it can't download Go modules from other non-public repos.
